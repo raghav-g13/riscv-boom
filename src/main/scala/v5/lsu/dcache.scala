@@ -509,9 +509,11 @@ class BoomNonBlockingDCacheModule(outer: BoomNonBlockingDCache) extends LazyModu
   // ------------
   // New requests
 
-  io.lsu.req.ready := metaReadArb.io.in(4).ready && dataReadArb.io.in(2).ready
-  metaReadArb.io.in(4).valid := io.lsu.req.valid
-  dataReadArb.io.in(2).valid := io.lsu.req.valid
+  // A barf.study L1D prefetch that has waited too long takes the next free cycle from the LSU.
+  val pfSteal = WireInit(false.B)
+  io.lsu.req.ready := metaReadArb.io.in(4).ready && dataReadArb.io.in(2).ready && !pfSteal
+  metaReadArb.io.in(4).valid := io.lsu.req.valid && !pfSteal
+  dataReadArb.io.in(2).valid := io.lsu.req.valid && !pfSteal
   for (w <- 0 until memWidth) {
     // Tag read for new requests
     metaReadArb.io.in(4).bits.req(w).idx    := io.lsu.req.bits(w).bits.addr >> blockOffBits
@@ -596,16 +598,72 @@ class BoomNonBlockingDCacheModule(outer: BoomNonBlockingDCache) extends LazyModu
 
   // -------
   // Prefetcher
-  val prefetch_fire = mshrs.io.prefetch.fire
+  // Prefetch source: BOOM's built-in MSHR prefetcher, or a barf.study L1D prefetcher if configured
+  // (barf.study.BoomStudyL1DPrefetcherKey). The study prefetcher trains on LSU requests (physical
+  // addresses, so prefetches stay within the 4 KiB page; PC from uop.debug_pc) and on refill
+  // latency measured from the D$'s own Acquire/Grant traffic.
+  val pfSrc = Wire(Decoupled(new BoomDCacheReq))
+  p(barf.study.BoomStudyL1DPrefetcherKey) match {
+    case None => pfSrc <> mshrs.io.prefetch
+    case Some(pp) =>
+      require(!enablePrefetching, "BOOM enablePrefetching and a barf.study L1D prefetcher are mutually exclusive")
+      mshrs.io.prefetch.ready := false.B
+      val g = barf.study.PFGeometry(barf.study.PFLevel.L1D, addrBits = paddrBits, pcBits = coreMaxAddrBits,
+                                    virtual = false, blockBytes = cacheBlockBytes)
+      val spf = Module(pp.instantiate(g))
+      val lanes = io.lsu.req.bits.map(b => b.valid && (b.bits.uop.uses_ldq || b.bits.uop.uses_stq))
+      val lane = PriorityMux(lanes, io.lsu.req.bits.map(_.bits))
+      val train = io.lsu.req.fire && lanes.reduce(_ || _)
+      spf.io.access.valid := train
+      spf.io.access.bits.addr := lane.addr
+      spf.io.access.bits.pc := lane.uop.debug_pc
+      spf.io.access.bits.pcValid := true.B
+      spf.io.access.bits.write := lane.uop.uses_stq
+
+      val q = Queue(spf.io.req, 2)
+      val cacheable = edge.manager.supportsAcquireBSafe(q.bits.addr, lgCacheBlockBytes.U)
+      pfSrc.valid := q.valid && cacheable
+      pfSrc.bits := DontCare
+      pfSrc.bits.addr := q.bits.addr
+      pfSrc.bits.uop := NullMicroOp
+      pfSrc.bits.uop.mem_cmd := Mux(q.bits.write, M_PFW, M_PFR)
+      q.ready := pfSrc.ready || !cacheable
+
+      val ft = Module(new barf.study.FillTracker(g, paddrBits - lgCacheBlockBytes, edge.client.endSourceId))
+      val recAddr = Mux(train, lane.addr, q.bits.addr)
+      ft.io.record.valid := train || pfSrc.fire
+      ft.io.record.bits.pline := recAddr >> lgCacheBlockBytes
+      ft.io.record.bits.line := recAddr >> lgCacheBlockBytes
+      ft.io.record.bits.pc := Mux(train, lane.uop.debug_pc, 0.U)
+      ft.io.record.bits.pcValid := train
+      ft.io.record.bits.prefetch := !train
+      ft.io.acquire.valid := tl_out.a.fire && tl_out.a.bits.opcode.isOneOf(TLMessages.AcquireBlock, TLMessages.AcquirePerm)
+      ft.io.acquire.bits.pline := tl_out.a.bits.address >> lgCacheBlockBytes
+      ft.io.acquire.bits.source := tl_out.a.bits.source
+      ft.io.grant.valid := tl_out.d.fire && edge.first(tl_out.d) && tl_out.d.bits.opcode.isOneOf(TLMessages.Grant, TLMessages.GrantData)
+      ft.io.grant.bits.source := tl_out.d.bits.source
+      spf.io.fill := ft.io.fill
+
+      // The LSU outranks prefetches and keeps the D$ port busy most cycles on an OoO core, so a
+      // prefetch would almost never get in. After studyPfMaxWait blocked cycles, hold the LSU off
+      // for one cycle (the LSU already handles req.ready low).
+      val studyPfMaxWait = 4
+      val pfWait = RegInit(0.U(log2Ceil(studyPfMaxWait + 1).W))
+      when (!pfSrc.valid || pfSrc.fire) { pfWait := 0.U }
+        .elsewhen (pfWait =/= studyPfMaxWait.U) { pfWait := pfWait + 1.U }
+      pfSteal := pfSrc.valid && pfWait === studyPfMaxWait.U
+  }
+
+  val prefetch_fire = pfSrc.fire
   val prefetch_req  = Wire(Vec(memWidth, new BoomDCacheReq))
   prefetch_req    := DontCare
-  prefetch_req(0) := mshrs.io.prefetch.bits
+  prefetch_req(0) := pfSrc.bits
   // Tag read for prefetch
-  metaReadArb.io.in(5).valid              := mshrs.io.prefetch.valid
-  metaReadArb.io.in(5).bits.req(0).idx    := mshrs.io.prefetch.bits.addr >> blockOffBits
+  metaReadArb.io.in(5).valid              := pfSrc.valid
+  metaReadArb.io.in(5).bits.req(0).idx    := pfSrc.bits.addr >> blockOffBits
   metaReadArb.io.in(5).bits.req(0).way_en := DontCare
   metaReadArb.io.in(5).bits.req(0).tag    := DontCare
-  mshrs.io.prefetch.ready := metaReadArb.io.in(5).ready
+  pfSrc.ready := metaReadArb.io.in(5).ready
   // Prefetch does not need to read data array
 
   val s0_valid = Mux(io.lsu.req.fire, VecInit(io.lsu.req.bits.map(_.valid)),

@@ -177,6 +177,10 @@ class BoomMSHR(implicit edge: TLEdgeOut, p: Parameters) extends BoomModule()(p)
   val commit_line = Reg(Bool())
   val grant_had_data = Reg(Bool())
   val finish_to_prefetch = Reg(Bool())
+  // A barf.study L1D prefetch has no RPQ entry, so without this it would be parked (or dropped) like a next-line
+  // prefetch instead of installed. With a study prefetcher configured, prefetch-only MSHRs install the line, as
+  // L1DStreamFill's pf_fill does through park_ok.
+  val commit_study_pf = p(barf.study.BoomStudyL1DPrefetcherKey).isDefined.B && isPrefetch(req.uop.mem_cmd)
   // LowLatencyMissPath (mshrEarlyRestart): the line buffer holds this line as granted, and no RPQ store has been
   // replayed into the line since (the late drain below may answer loads from it)
   val lb_valid = RegInit(false.B)
@@ -484,7 +488,7 @@ class BoomMSHR(implicit edge: TLEdgeOut, p: Parameters) extends BoomModule()(p)
     when (rpq.io.deq.fire) {
       commit_line   := true.B
     }
-      .elsewhen (!fastIns && rpq.io.empty && !commit_line && park_ok)
+      .elsewhen (!fastIns && rpq.io.empty && !commit_line && park_ok && !commit_study_pf)
     {
       when (!rpq.io.enq.fire) {
         next_state := s_mem_finish_1
