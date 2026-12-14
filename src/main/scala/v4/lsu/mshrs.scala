@@ -140,6 +140,10 @@ class BoomMSHR(implicit edge: TLEdgeOut, p: Parameters) extends BoomModule()(p)
   val commit_line = Reg(Bool())
   val grant_had_data = Reg(Bool())
   val finish_to_prefetch = Reg(Bool())
+  // A barf.study L1D prefetch has no RPQ entry, so without this it would take the
+  // "misspeculated, nothing to commit" exit and the refilled line would be dropped.
+  // With a study prefetcher configured, prefetch-only MSHRs commit the line into the cache.
+  val commit_study_pf = p(barf.study.BoomStudyL1DPrefetcherKey).isDefined.B && isPrefetch(req.uop.mem_cmd)
 
   // Block probes if a tag write we started is still in the pipeline
   val meta_hazard = RegInit(0.U(2.W))
@@ -287,7 +291,7 @@ class BoomMSHR(implicit edge: TLEdgeOut, p: Parameters) extends BoomModule()(p)
     when (rpq.io.deq.fire) {
       commit_line   := true.B
     }
-      .elsewhen (rpq.io.empty && !commit_line)
+      .elsewhen (rpq.io.empty && !commit_line && !commit_study_pf)
     {
       when (!rpq.io.enq.fire) {
         state := s_mem_finish_1
